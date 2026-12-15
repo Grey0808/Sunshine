@@ -101,6 +101,7 @@ list(PREPEND PLATFORM_LIBRARIES
         libstdc++.a
         libwinpthread.a
         minhook::minhook
+        mmdevapi
         ntdll
         setupapi
         shlwapi

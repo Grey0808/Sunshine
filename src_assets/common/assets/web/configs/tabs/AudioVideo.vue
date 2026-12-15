@@ -84,6 +84,14 @@ const config = ref(props.config)
                   v-model="config.external_audio"
                   default="false"
         ></Checkbox>
+
+        <!-- Exclude Process from Audio Capture -->
+        <div class="mb-3">
+          <label for="audio_exclude_process" class="form-label">{{ $t('config.audio_exclude_process') }}</label>
+          <input type="text" class="form-control" id="audio_exclude_process" :placeholder="$t('config.audio_exclude_process_placeholder')"
+                 v-model="config.audio_exclude_process" />
+          <div class="form-text">{{ $t('config.audio_exclude_process_desc') }}</div>
+        </div>
       </template>
     </PlatformLayout>
 

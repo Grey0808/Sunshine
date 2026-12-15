@@ -975,6 +975,38 @@ consent prompt for directory ACLs, so the Web UI shows setup steps for correctin
     </tr>
 </table>
 
+### audio_exclude_process
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Specifies a Windows executable name (for example, `Discord.exe` or `Sharkord.exe`) whose audio
+            and child process tree are excluded from capture using the Windows WASAPI Process Loopback API.
+            Leave empty to use standard system audio endpoint loopback unchanged.
+            <br>
+            <br>
+            If the target process is not running when streaming starts, Sunshine falls back to standard
+            loopback and automatically switches to process exclusion if the process starts or restarts
+            during the stream.
+            @note{Requires Windows 10 build 20348+ or Windows 11. Windows WASAPI Process Loopback supports
+            excluding only one process tree at a time, and running Sunshine as a Session 0 service may have
+            different process visibility or audio session isolation behavior.}
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            audio_exclude_process = Discord.exe
+            @endcode</td>
+    </tr>
+</table>
+
 ### adapter_name
 
 <table>

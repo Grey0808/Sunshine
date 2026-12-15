@@ -245,6 +245,7 @@ namespace config {
     bool stream;  ///< Enable audio streaming to clients
     bool install_steam_drivers;  ///< Install Steam audio drivers for enhanced compatibility
     bool external_audio;  ///< Windows capture-only mode; an external router owns endpoint defaults and formats.
+    std::string exclude_process;  ///< Process executable name to exclude from Windows WASAPI process loopback audio capture.
   };
 
   /**

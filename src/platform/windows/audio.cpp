@@ -5,11 +5,17 @@
 #define INITGUID
 
 // standard includes
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <format>
 #include <functional>
+#include <string>
+#include <string_view>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 // platform includes
 #include <Audioclient.h>
@@ -18,6 +24,38 @@
 #include <newdev.h>
 #include <roapi.h>
 #include <synchapi.h>
+#include <tlhelp32.h>
+#if defined(__has_include)
+  #if __has_include(<audioclientactivationparams.h>)
+    #include <audioclientactivationparams.h>
+  #endif
+#endif
+
+#ifndef VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK
+  #define VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK L"VAD\\Process_Loopback"
+
+  typedef enum PROCESS_LOOPBACK_MODE {
+    PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE = 0,
+    PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE = 1
+  } PROCESS_LOOPBACK_MODE;
+
+  typedef struct AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+    DWORD TargetProcessId;
+    PROCESS_LOOPBACK_MODE ProcessLoopbackMode;
+  } AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS;
+
+  typedef enum AUDIOCLIENT_ACTIVATION_TYPE {
+    AUDIOCLIENT_ACTIVATION_TYPE_DEFAULT = 0,
+    AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK = 1
+  } AUDIOCLIENT_ACTIVATION_TYPE;
+
+  typedef struct AUDIOCLIENT_ACTIVATION_PARAMS {
+    AUDIOCLIENT_ACTIVATION_TYPE ActivationType;
+    union {
+      AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS ProcessLoopbackParams;
+    };
+  } AUDIOCLIENT_ACTIVATION_PARAMS;
+#endif
 
 // local includes
 #include "src/config.h"
@@ -413,6 +451,313 @@ namespace platf::audio {
   }
 
   /**
+   * @brief Check whether the running Windows version supports WASAPI Process Loopback (build 20348+).
+   *
+   * @return `true` on Windows 10 build 20348+ and Windows 11; `false` otherwise.
+   */
+  bool is_process_loopback_supported() {
+    static const bool supported = []() {
+      using rtl_get_version_fn = LONG(WINAPI *)(PRTL_OSVERSIONINFOW);
+      auto ntdll = GetModuleHandleW(L"ntdll.dll");
+      if (!ntdll) {
+        return false;
+      }
+
+      auto rtl_get_version = reinterpret_cast<rtl_get_version_fn>(
+        reinterpret_cast<void *>(GetProcAddress(ntdll, "RtlGetVersion"))
+      );
+      if (!rtl_get_version) {
+        return false;
+      }
+
+      RTL_OSVERSIONINFOW osvi {};
+      osvi.dwOSVersionInfoSize = sizeof(osvi);
+      if (rtl_get_version(&osvi) != 0) {
+        return false;
+      }
+
+      return osvi.dwMajorVersion > 10 || (osvi.dwMajorVersion == 10 && osvi.dwBuildNumber >= 20348);
+    }();
+    return supported;
+  }
+
+  /**
+   * @brief Trim leading and trailing ASCII whitespace from a configured process name.
+   *
+   * @param name Raw configured process name.
+   * @return Trimmed process name.
+   */
+  std::string trim_process_name(std::string_view name) {
+    constexpr std::string_view whitespace = " \t\r\n"sv;
+    auto start = name.find_first_not_of(whitespace);
+    if (start == std::string_view::npos) {
+      return {};
+    }
+    auto end = name.find_last_not_of(whitespace);
+    return std::string {name.substr(start, end - start + 1)};
+  }
+
+  /**
+   * @brief Find the root parent PID for a target executable name (case-insensitive).
+   *
+   * Multi-process applications such as Electron/Chromium spawn child processes with
+   * the same executable name; this selects a matching process whose parent PID does
+   * not share the same executable name so process-tree exclusion covers all children.
+   *
+   * @param process_name Executable filename to match (for example, `Discord.exe`).
+   * @return Root process ID, or `0` if no matching process is running.
+   */
+  DWORD find_root_process_pid(const std::string &process_name) {
+    if (process_name.empty()) {
+      return 0;
+    }
+
+    std::wstring target_exe = utf_utils::from_utf8(process_name);
+    if (target_exe.empty()) {
+      return 0;
+    }
+
+    HANDLE raw_snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (raw_snapshot == INVALID_HANDLE_VALUE) {
+      BOOST_LOG(warning) << "CreateToolhelp32Snapshot failed while searching for ["sv << process_name
+                         << "]: [0x"sv << util::hex(GetLastError()).to_string_view() << ']';
+      return 0;
+    }
+    handle_t snapshot {raw_snapshot};
+
+    PROCESSENTRY32W pe {};
+    pe.dwSize = sizeof(pe);
+    if (!Process32FirstW(snapshot.get(), &pe)) {
+      return 0;
+    }
+
+    std::unordered_set<DWORD> matching_pids;
+    std::vector<std::pair<DWORD, DWORD>> matching_procs;
+    do {
+      if (_wcsicmp(pe.szExeFile, target_exe.c_str()) == 0) {
+        matching_pids.insert(pe.th32ProcessID);
+        matching_procs.emplace_back(pe.th32ProcessID, pe.th32ParentProcessID);
+      }
+    } while (Process32NextW(snapshot.get(), &pe));
+
+    if (matching_procs.empty()) {
+      return 0;
+    }
+
+    for (const auto &[pid, parent_pid] : matching_procs) {
+      if (matching_pids.find(parent_pid) == matching_pids.end()) {
+        return pid;
+      }
+    }
+
+    return matching_procs.front().first;
+  }
+
+  /**
+   * @brief Minimal agile COM completion handler for `ActivateAudioInterfaceAsync`.
+   */
+  class process_loopback_activation_handler_t final: public IActivateAudioInterfaceCompletionHandler {
+  public:
+    process_loopback_activation_handler_t():
+        ref_count {1},
+        completion_event {CreateEventA(nullptr, FALSE, FALSE, nullptr)} {
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+      if (!ppv) {
+        return E_POINTER;
+      }
+
+      static constexpr GUID k_iid_agile_object = {
+        0x94ea2b94,
+        0xe9cc,
+        0x49e0,
+        {0xc0, 0xff, 0xee, 0x64, 0xca, 0x8f, 0x5b, 0x90}
+      };
+      static constexpr GUID k_iid_completion_handler = {
+        0x41d949ab,
+        0x9862,
+        0x444a,
+        {0x80, 0xf6, 0xc2, 0x61, 0x33, 0x4d, 0xa5, 0xeb}
+      };
+
+      if (IsEqualIID(riid, IID_IUnknown) ||
+          IsEqualIID(riid, k_iid_completion_handler) ||
+          IsEqualIID(riid, k_iid_agile_object)) {
+        *ppv = static_cast<IActivateAudioInterfaceCompletionHandler *>(this);
+        AddRef();
+        return S_OK;
+      }
+
+      *ppv = nullptr;
+      return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+      return static_cast<ULONG>(InterlockedIncrement(&ref_count));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+      auto count = InterlockedDecrement(&ref_count);
+      if (count == 0) {
+        delete this;
+      }
+      return static_cast<ULONG>(count);
+    }
+
+    HRESULT STDMETHODCALLTYPE ActivateCompleted(IActivateAudioInterfaceAsyncOperation *operation) override {
+      HRESULT activate_hr = E_FAIL;
+      IUnknown *unk = nullptr;
+      HRESULT hr = operation ? operation->GetActivateResult(&activate_hr, &unk) : E_POINTER;
+      if (SUCCEEDED(hr) && SUCCEEDED(activate_hr) && unk) {
+        hr = unk->QueryInterface(IID_IAudioClient, reinterpret_cast<void **>(&audio_client));
+        unk->Release();
+        activate_result = hr;
+      } else {
+        if (unk) {
+          unk->Release();
+        }
+        activate_result = FAILED(hr) ? hr : activate_hr;
+      }
+
+      if (completion_event) {
+        SetEvent(completion_event.get());
+      }
+      return S_OK;
+    }
+
+    HANDLE event_handle() {
+      return completion_event.get();
+    }
+
+    HRESULT result() const {
+      return activate_result;
+    }
+
+    audio_client_t take_audio_client() {
+      return std::move(audio_client);
+    }
+
+  private:
+    ~process_loopback_activation_handler_t() = default;
+
+    LONG ref_count;
+    handle_t completion_event;
+    HRESULT activate_result = E_FAIL;
+    audio_client_t audio_client;
+  };
+
+  using activation_handler_t = util::safe_ptr<process_loopback_activation_handler_t, &Release<process_loopback_activation_handler_t>>;
+  using async_op_t = util::safe_ptr<IActivateAudioInterfaceAsyncOperation, &Release<IActivateAudioInterfaceAsyncOperation>>;
+
+  /**
+   * @brief Create and initialize a WASAPI Process Loopback `IAudioClient` excluding a target process tree.
+   *
+   * @param target_pid Root process ID whose process tree should be excluded from capture.
+   * @param format Target capture format (48 kHz 32-bit IEEE float).
+   * @return Initialized `IAudioClient`, or empty handle on failure.
+   */
+  audio_client_t make_process_loopback_audio_client(DWORD target_pid, const format_t &format) {
+    activation_handler_t handler {new process_loopback_activation_handler_t()};
+    if (!handler->event_handle()) {
+      BOOST_LOG(error) << "Couldn't create completion event for process loopback activation"sv;
+      return nullptr;
+    }
+
+    AUDIOCLIENT_ACTIVATION_PARAMS activation_params {};
+    activation_params.ActivationType = AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK;
+    activation_params.ProcessLoopbackParams.TargetProcessId = target_pid;
+    activation_params.ProcessLoopbackParams.ProcessLoopbackMode = PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE;
+
+    PROPVARIANT activate_params {};
+    activate_params.vt = VT_BLOB;
+    activate_params.blob.cbSize = sizeof(activation_params);
+    activate_params.blob.pBlobData = reinterpret_cast<BYTE *>(&activation_params);
+
+    async_op_t async_op;
+    HRESULT status = ActivateAudioInterfaceAsync(
+      VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+      IID_IAudioClient,
+      &activate_params,
+      handler.get(),
+      &async_op
+    );
+    if (FAILED(status)) {
+      BOOST_LOG(error) << "ActivateAudioInterfaceAsync failed for process loopback (PID "sv << target_pid
+                       << "): [0x"sv << util::hex(status).to_string_view() << ']';
+      return nullptr;
+    }
+
+    constexpr DWORD k_activation_timeout_ms = 5000;
+    DWORD wait_result = WaitForSingleObject(handler->event_handle(), k_activation_timeout_ms);
+    if (wait_result != WAIT_OBJECT_0) {
+      BOOST_LOG(error) << "Timed out waiting for process loopback audio client activation (PID "sv << target_pid << ')';
+      return nullptr;
+    }
+
+    if (FAILED(handler->result())) {
+      BOOST_LOG(error) << "Process loopback audio client activation failed (PID "sv << target_pid
+                       << "): [0x"sv << util::hex(handler->result()).to_string_view() << ']';
+      return nullptr;
+    }
+
+    audio_client_t audio_client = handler->take_audio_client();
+    if (!audio_client) {
+      return nullptr;
+    }
+
+    // VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK does not support GetMixFormat(); initialize with an explicit 48 kHz 32-bit float format.
+    WAVEFORMATEXTENSIBLE capture_waveformat =
+      create_waveformat(sample_format_e::f32, format.channel_count, format.capture_waveformat_channel_mask);
+
+    constexpr DWORD stream_flags =
+      AUDCLNT_STREAMFLAGS_LOOPBACK |
+      AUDCLNT_STREAMFLAGS_EVENTCALLBACK |
+      AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
+      AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+
+    status = audio_client->Initialize(
+      AUDCLNT_SHAREMODE_SHARED,
+      stream_flags,
+      0,
+      0,
+      reinterpret_cast<LPWAVEFORMATEX>(&capture_waveformat),
+      nullptr
+    );
+
+    if (FAILED(status) && format.channel_count == 2) {
+      WAVEFORMATEX fallback_format {};
+      fallback_format.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+      fallback_format.nChannels = 2;
+      fallback_format.nSamplesPerSec = SAMPLE_RATE;
+      fallback_format.wBitsPerSample = 32;
+      fallback_format.nBlockAlign = fallback_format.nChannels * (fallback_format.wBitsPerSample / 8);
+      fallback_format.nAvgBytesPerSec = fallback_format.nSamplesPerSec * fallback_format.nBlockAlign;
+      fallback_format.cbSize = 0;
+
+      status = audio_client->Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        stream_flags,
+        0,
+        0,
+        &fallback_format,
+        nullptr
+      );
+    }
+
+    if (FAILED(status)) {
+      BOOST_LOG(error) << "Couldn't initialize process loopback audio client for ["sv << format.name
+                       << "] (PID "sv << target_pid << "): [0x"sv << util::hex(status).to_string_view() << ']';
+      return nullptr;
+    }
+
+    BOOST_LOG(info) << "Process loopback audio capture format is "sv
+                    << logging::bracket(waveformat_to_pretty_string(capture_waveformat));
+
+    return audio_client;
+  }
+
+  /**
    * @brief Query the default Windows render endpoint.
    *
    * @param device_enum Windows multimedia device enumerator.
@@ -637,26 +982,74 @@ namespace platf::audio {
         return -1;
       }
 
-      select_capture_device(std::move(capture_device));
+      exclude_process_name = trim_process_name(config::audio.exclude_process);
+      using_process_loopback = false;
+      excluded_process_pid = 0;
+      failed_process_pid = 0;
+      excluded_process_handle.reset();
 
-      if (!device) {
-        return -1;
+      if (!exclude_process_name.empty()) {
+        if (!is_process_loopback_supported()) {
+          BOOST_LOG(warning) << "audio_exclude_process is set to ["sv << exclude_process_name
+                             << "], but WASAPI Process Loopback requires Windows 10 build 20348+ / Windows 11; falling back to standard loopback"sv;
+          exclude_process_name.clear();
+        } else {
+          last_process_check = std::chrono::steady_clock::now();
+          DWORD root_pid = find_root_process_pid(exclude_process_name);
+          if (root_pid != 0) {
+            for (const auto &format : formats) {
+              if (format.channel_count != channels_out) {
+                continue;
+              }
+
+              BOOST_LOG(debug) << "Trying process loopback audio format ["sv << format.name << ']';
+              audio_client = make_process_loopback_audio_client(root_pid, format);
+              if (audio_client) {
+                channels = channels_out;
+                using_process_loopback = true;
+                excluded_process_pid = root_pid;
+                excluded_process_handle.reset(OpenProcess(SYNCHRONIZE, FALSE, root_pid));
+                follows_default_device = false;
+                BOOST_LOG(info) << "Using WASAPI Process Loopback excluding ["sv << exclude_process_name
+                                << "] (root PID "sv << root_pid << ')';
+                break;
+              }
+            }
+
+            if (!using_process_loopback) {
+              failed_process_pid = root_pid;
+              BOOST_LOG(warning) << "Process loopback initialization failed for ["sv << exclude_process_name
+                                 << "] (root PID "sv << root_pid << "); falling back to standard audio loopback"sv;
+            }
+          } else {
+            BOOST_LOG(warning) << "Target process ["sv << exclude_process_name
+                               << "] is not currently running; falling back to standard audio loopback"sv;
+          }
+        }
       }
 
-      for (const auto &format : formats) {
-        if (format.channel_count != channels_out) {
-          BOOST_LOG(debug) << "Skipping audio format ["sv << format.name << "] with channel count ["sv
-                           << format.channel_count << " != "sv << channels_out << ']';
-          continue;
+      if (!using_process_loopback) {
+        select_capture_device(std::move(capture_device));
+
+        if (!device) {
+          return -1;
         }
 
-        BOOST_LOG(debug) << "Trying audio format ["sv << format.name << ']';
-        audio_client = make_audio_client(device, format);
+        for (const auto &format : formats) {
+          if (format.channel_count != channels_out) {
+            BOOST_LOG(debug) << "Skipping audio format ["sv << format.name << "] with channel count ["sv
+                             << format.channel_count << " != "sv << channels_out << ']';
+            continue;
+          }
 
-        if (audio_client) {
-          BOOST_LOG(debug) << "Found audio format ["sv << format.name << ']';
-          channels = channels_out;
-          break;
+          BOOST_LOG(debug) << "Trying audio format ["sv << format.name << ']';
+          audio_client = make_audio_client(device, format);
+
+          if (audio_client) {
+            BOOST_LOG(debug) << "Found audio format ["sv << format.name << ']';
+            channels = channels_out;
+            break;
+          }
         }
       }
 
@@ -665,8 +1058,10 @@ namespace platf::audio {
         return -1;
       }
 
-      REFERENCE_TIME default_latency;
-      audio_client->GetDevicePeriod(&default_latency, nullptr);
+      REFERENCE_TIME default_latency = 100000;  // 10ms fallback for virtual process loopback devices where GetDevicePeriod is unsupported
+      if (FAILED(audio_client->GetDevicePeriod(&default_latency, nullptr)) || default_latency <= 0) {
+        default_latency = 100000;
+      }
       default_latency_ms = default_latency / 1000;
       continuous_audio = continuous;
 
@@ -761,6 +1156,11 @@ namespace platf::audio {
 
       block_aligned_t block_aligned;
 
+      // Check whether the excluded target process started, exited, or restarted with a new PID
+      if (check_excluded_process_changed()) {
+        return capture_e::reinit;
+      }
+
       // Check if the default audio device has changed
       if (endpt_notification.check_default_render_device_changed()) {
         // Invoke the audio_control_t's callback if it wants one
@@ -843,6 +1243,49 @@ namespace platf::audio {
       return capture_e::ok;
     }
 
+    /**
+     * @brief Monitor the configured excluded process for exit, restart, or mid-stream launch.
+     *
+     * @return `true` when the audio client should be reinitialized to update process exclusion.
+     */
+    bool check_excluded_process_changed() {
+      if (exclude_process_name.empty()) {
+        return false;
+      }
+
+      if (using_process_loopback && excluded_process_handle) {
+        if (WaitForSingleObject(excluded_process_handle.get(), 0) == WAIT_OBJECT_0) {
+          BOOST_LOG(info) << "Excluded process ["sv << exclude_process_name << "] (PID "sv << excluded_process_pid
+                          << ") exited; reinitializing audio capture"sv;
+          return true;
+        }
+      }
+
+      constexpr auto k_poll_interval = std::chrono::milliseconds(2500);
+      auto now = std::chrono::steady_clock::now();
+      if (now - last_process_check < k_poll_interval) {
+        return false;
+      }
+      last_process_check = now;
+
+      DWORD current_pid = find_root_process_pid(exclude_process_name);
+      if (using_process_loopback) {
+        if (current_pid != excluded_process_pid) {
+          BOOST_LOG(info) << "Excluded process ["sv << exclude_process_name << "] root PID changed ("sv
+                          << excluded_process_pid << " -> "sv << current_pid << "); reinitializing audio capture"sv;
+          return true;
+        }
+      } else if (current_pid == 0) {
+        failed_process_pid = 0;
+      } else if (current_pid != failed_process_pid) {
+        BOOST_LOG(info) << "Excluded process ["sv << exclude_process_name << "] started (root PID "sv
+                        << current_pid << "); switching to WASAPI Process Loopback"sv;
+        return true;
+      }
+
+      return false;
+    }
+
   public:
     handle_t audio_event;  ///< Event signaled by WASAPI when captured audio is available.
 
@@ -861,6 +1304,13 @@ namespace platf::audio {
     int channels;  ///< Number of channels in the capture format.
     bool continuous_audio;  ///< Whether audio packets continue during silence.
     bool follows_default_device;  ///< Whether capture follows the default render device rather than an explicit sink.
+
+    std::string exclude_process_name;  ///< Configured executable name excluded via WASAPI Process Loopback.
+    DWORD excluded_process_pid = 0;  ///< Active root PID bound to the process loopback client.
+    DWORD failed_process_pid = 0;  ///< Root PID whose process loopback activation failed, preventing reinit loops.
+    handle_t excluded_process_handle;  ///< Process handle used for fast exit detection when accessible.
+    bool using_process_loopback = false;  ///< Whether capture currently uses WASAPI Process Loopback.
+    std::chrono::steady_clock::time_point last_process_check {};  ///< Timestamp of the last process snapshot poll.
 
     HANDLE mmcss_task_handle = nullptr;  ///< MMCSS task handle for the audio capture thread.
   };
