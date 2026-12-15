@@ -626,7 +626,7 @@ namespace platf::audio {
       return S_OK;
     }
 
-    HANDLE event_handle() const {
+    HANDLE event_handle() {
       return completion_event.get();
     }
 
